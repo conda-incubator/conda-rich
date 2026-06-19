@@ -1,189 +1,177 @@
 """
-Defines a "rich" reporter backend
-This reporter handler provides the default output for conda.
+Defines a "rich" reporter backend.
+This reporter backend provides Rich-based output for conda.
 """
 
 from __future__ import annotations
 
 import sys
 
-from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from rich.console import Console
 from rich.live import Live
-from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.progress import Progress, SpinnerColumn, TaskID, TextColumn
 from rich.prompt import Prompt
 
 from conda.base.context import context
-from conda.exceptions import CondaError
 from conda.plugins import CondaReporterBackend, hookimpl
-from conda.plugins.types import ProgressBarBase, ReporterRendererBase, SpinnerBase
+from conda.plugins.reporter_backends.events import (
+    DetailViewEvent,
+    EnvsListEvent,
+    FetchSectionEndEvent,
+    FetchSectionStartEvent,
+    FetchTaskEndEvent,
+    FetchTaskProgressEvent,
+    FetchTaskStartEvent,
+    RenderDataEvent,
+    SpinnerEndEvent,
+    SpinnerStartEvent,
+)
+from conda.plugins.types import ReporterRendererBase
 
 if TYPE_CHECKING:
-    from typing import ContextManager
-
-
-class QuietProgressBar(ProgressBarBase):
-    """
-    Progress bar class used when no output should be printed
-    """
-
-    def __init__(self, description, **kwargs):
-        super().__init__(description, **kwargs)
-
-        sys.stdout.write(f"...downloading {description}...\n")
-
-    def update_to(self, fraction) -> None:
-        pass
-
-    def refresh(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
+    pass
 
 
 class RichReporterRenderer(ReporterRendererBase):
     """
-    Default implementation for console reporting in conda
+    Rich-based implementation for console reporting in conda.
     """
 
-    def detail_view(self, data: dict[str, str | int | bool], **kwargs) -> str:
-        table_parts = [""]
-        longest_header = max(map(len, data.keys()))
+    def __init__(self) -> None:
+        self._progress: Progress | None = None
+        self._task_ids: dict[int, TaskID] = {}   # task_id → rich TaskID
+        self._spinners: dict[str, Live] = {}      # message → Live context
 
+    # ------------------------------------------------------------------
+    # render_* event handlers
+    # ------------------------------------------------------------------
+
+    def render_data(self, event: RenderDataEvent) -> None:
+        text = str(event.data)
+        if not text.endswith("\n"):
+            text += "\n"
+        sys.stdout.write(text)
+
+    def render_detail_view(self, event: DetailViewEvent) -> None:
+        data = event.data
+        longest_header = max(map(len, data.keys()))
+        table_parts = [""]
         for header, value in data.items():
             table_parts.append(f" {header:>{longest_header}} : {value}")
-
         table_parts.append("\n")
+        sys.stdout.write("\n".join(table_parts))
 
+    def render_envs_list(self, event: EnvsListEvent) -> None:
+        console = Console(file=sys.stdout)
+        with console.capture() as capture:
+            console.print("Environments")
+            console.print(list(event.prefixes))
+        sys.stdout.write(capture.get())
+
+    def render_spinner_start(self, event: SpinnerStartEvent) -> None:
+        if context.quiet:
+            sys.stdout.write(f"{event.message}: ...working... ")
+            sys.stdout.flush()
+        else:
+            progress = Progress(
+                TextColumn("[progress.description]{task.description}"),
+                SpinnerColumn("aesthetic"),
+            )
+            live = Live(progress, transient=True)
+            live.__enter__()
+            progress.add_task(event.message, start=False)
+            self._spinners[event.message] = live
+
+    def render_spinner_end(self, event: SpinnerEndEvent) -> None:
+        if context.quiet:
+            if event.success:
+                sys.stdout.write("done\n")
+            else:
+                sys.stdout.write("failed\n")
+            sys.stdout.flush()
+        else:
+            live = self._spinners.pop(event.message, None)
+            if live is not None:
+                live.console.print(f"{event.message} (done)")
+                live.__exit__(None, None, None)
+
+    def render_fetch_section_start(self, event: FetchSectionStartEvent) -> None:
+        console = Console(file=sys.stdout)
+        self._progress = Progress(transient=True, console=console)
+        self._task_ids = {}
+        self._progress.start()
+
+    def render_fetch_task_start(self, event: FetchTaskStartEvent) -> None:
+        if self._progress is None:
+            return  # defensive: no-op if section was never started
+        description = f"{event.name}-{event.version}" if event.name else ""
+        rich_task_id = self._progress.add_task(description, total=1)
+        self._task_ids[event.task_id] = rich_task_id
+
+    def render_fetch_task_progress(self, event: FetchTaskProgressEvent) -> None:
+        if self._progress is None:
+            return
+        rich_task_id = self._task_ids.get(event.task_id)
+        if rich_task_id is not None:
+            self._progress.update(rich_task_id, completed=event.fraction)
+
+    def render_fetch_task_end(self, event: FetchTaskEndEvent) -> None:
+        if self._progress is None:
+            return
+        rich_task_id = self._task_ids.get(event.task_id)
+        if rich_task_id is not None:
+            self._progress.update(rich_task_id, completed=1.0)
+            self._progress.stop_task(rich_task_id)
+
+    def render_fetch_section_end(self, event: FetchSectionEndEvent) -> None:
+        if self._progress is not None:
+            self._progress.stop()
+            self._progress = None
+            self._task_ids.clear()
+
+    # ------------------------------------------------------------------
+    # Synchronous query
+    # ------------------------------------------------------------------
+
+    def prompt(
+        self, message: str = "Continue?", choices=("yes", "no"), default: str = "yes"
+    ) -> str:
+        """Implementation of prompt using rich."""
+        return Prompt.ask(message, choices=list(choices), default=default)
+
+    # ------------------------------------------------------------------
+    # Legacy factory methods — kept so the deprecated base-class path
+    # still dispatches correctly during the migration window.
+    # ------------------------------------------------------------------
+
+    def detail_view(self, data: dict[str, str | int | bool], **kwargs) -> str:
+        longest_header = max(map(len, data.keys()))
+        table_parts = [""]
+        for header, value in data.items():
+            table_parts.append(f" {header:>{longest_header}} : {value}")
+        table_parts.append("\n")
         return "\n".join(table_parts)
 
     def envs_list(self, data, **kwargs) -> str:
         console = Console(file=sys.stdout)
-
         with console.capture() as capture:
             console.print("Environments")
             console.print(data)
-
         return capture.get()
 
-    def progress_bar(
-        self,
-        description: str,
-        **kwargs,
-    ) -> ProgressBarBase:
-        """
-        Determines whether to return a RichProgressBar or QuietProgressBar
-        """
-        if context.quiet:
-            return QuietProgressBar(description, **kwargs)
-        else:
-            return RichProgressBar(description, **kwargs)
-
-    @classmethod
-    def progress_bar_context_manager(cls) -> ContextManager:
-        @contextmanager
-        def rich_context_manager():
-            console = Console(file=sys.stdout)
-            with Progress(transient=True, console=console) as progress:
-                yield progress
-
-        return rich_context_manager()
+    def progress_bar(self, description: str, **kwargs):
+        raise NotImplementedError(
+            "RichReporterRenderer uses the event-based render_fetch_* methods; "
+            "progress_bar() is no longer supported."
+        )
 
     def spinner(self, message, fail_message="failed\n"):
-        if context.quiet:
-            return QuietSpinner(message, fail_message)
-        else:
-            return RichSpinner(message, fail_message)
-
-    def prompt(
-        self, message: str = "Continue?", choices=("yes", "no"), default: str = "yes"
-    ):
-        """
-        Implementation of prompt
-        """
-        return Prompt.ask(message, choices=choices, default=default)
-
-
-class RichProgressBar(ProgressBarBase):
-    def __init__(
-        self,
-        description: str,
-        context_manager=None,
-        visible_when_finished=False,
-        **kwargs,
-    ) -> None:
-        super().__init__(description)
-
-        self.progress: Progress | None = None
-        self.visible_when_finished = visible_when_finished
-
-        if isinstance(context_manager, Progress):
-            self.progress = context_manager
-
-        # Unrecoverable state has been reached
-        if self.progress is None:
-            raise CondaError(
-                "Rich is configured, but there is no progress bar available"
-            )
-
-        self.task = self.progress.add_task(description, total=1)
-
-    def update_to(self, fraction) -> None:
-        if self.progress is not None:
-            self.progress.update(self.task, completed=fraction)
-
-            if fraction == 1:
-                self.progress.update(self.task, visible=self.visible_when_finished)
-
-    def close(self) -> None:
-        if self.progress is not None:
-            self.progress.stop_task(self.task)
-
-    def refresh(self) -> None:
-        if self.progress is not None:
-            self.progress.refresh()
-
-
-class RichSpinner(SpinnerBase):
-    def __init__(self, message: str, fail_message: str = "failed\n"):
-        super().__init__(message, fail_message)
-
-        self.live_ctx = None
-        self.live = None
-        self.task_id = None
-
-    def __enter__(self):
-        self.progress = Progress(
-            TextColumn("[progress.description]{task.description}"),
-            SpinnerColumn("aesthetic"),
+        raise NotImplementedError(
+            "RichReporterRenderer uses the event-based render_spinner_* methods; "
+            "spinner() is no longer supported."
         )
-        self.live_ctx = Live(self.progress, transient=True)
-        self.live = self.live_ctx.__enter__()
-        self.progress.add_task(self.message, start=False)
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.live_ctx is not None:
-            self.live.console.print(f"{self.message} (done)")
-            self.live_ctx.__exit__(exc_type, exc_val, exc_tb)
-
-
-class QuietSpinner(SpinnerBase):
-    def __enter__(self):
-        sys.stdout.write(f"{self.message}: ")
-        sys.stdout.flush()
-
-        sys.stdout.write("...working... ")
-        sys.stdout.flush()
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type or exc_val:
-            sys.stdout.write(f"{self.fail_message}\n")
-        else:
-            sys.stdout.write("done\n")
-        sys.stdout.flush()
 
 
 @hookimpl
